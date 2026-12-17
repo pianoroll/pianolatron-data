@@ -12,7 +12,6 @@ import argparse
 import json
 import logging
 import re
-import xml.etree.ElementTree as ET
 from csv import DictReader
 from datetime import date
 from pathlib import Path
@@ -101,10 +100,11 @@ def add_page_to_sitemap(url, sitemap_root, current_date, priority=0.8):
     sitemap_priority.text = str(priority)
 
 
-def get_metadata_for_druid(druid, redownload_xml):
-    """Obtains a .xml metadata file for the roll specified by DRUID either
-    from the local input/xml/ folder or the Stanford Digital Repository, then
-    parses the XML to build the metadata dictionary for the roll.
+def get_metadata_for_druid(druid, redownload_metadata):
+    """Obtains .mods XML  and .json metadata files for the roll specified by
+    DRUID either from the local input/xml/ and input/json folders or the
+    Stanford Digital Repository, then parses the metadata files to build the
+    metadata dictionary for the roll.
     """
 
     def get_value_by_xpath(xpath):
@@ -125,62 +125,60 @@ def get_metadata_for_druid(druid, redownload_xml):
                 return value
         return value
 
-    xml_filepath = Path(f"input/xml/{druid}.xml")
+    xml_filepath = Path(f"input/xml/{druid}.mods")
 
-    if not xml_filepath.exists() or redownload_xml:
-        response = requests.get(f"{PURL_BASE}{druid}.xml")
+    if not xml_filepath.exists() or redownload_metadata:
+        response = requests.get(f"{PURL_BASE}{druid}.mods")
         xml_data = response.text
         with xml_filepath.open("w", encoding="utf-8") as _fh:
-            _fh.write(xml_data)
+            json.dump(xml_data, _fh)
     else:
         xml_data = xml_filepath.open("r", encoding="utf-8").read()
 
+    json_filepath = Path(f"input/json/{druid}.json")
+
+    if not json_filepath.exists() or redownload_metadata:
+        response = requests.get(f"{PURL_BASE}{druid}.json")
+        json_data = response.json()
+        with json_filepath.open("w", encoding="utf-8") as _fh:
+            json.dump(json_data, _fh)
+    else:
+        json_data = json.load(json_filepath.open("r", encoding="utf-8"))
+
     catkey = None
     object_label = None
-    # Manually parse out the catkey from the identityMetadata section, which
-    # doesn't have an associated xmlns, making it difficult to parse with lxml
-    identity_xml = xml_data.split(r"<identityMetadata")[1].split(
-        r"</identityMetadata>"
-    )[0]
-    if identity_xml.find("catkey") != -1:
-        catkey = identity_xml.split(r'<otherId name="catkey">')[1].split(r"</otherId>")[
-            0
-        ]
-    elif identity_xml.find("folio_instance_hrid") != -1:
-        catkey = (
-            identity_xml.split(r'<otherId name="folio_instance_hrid">')[1]
-            .split(r"</otherId>")[0]
-            .replace("a", "")
-        )
-    else:
-        logging.error(f"Unable to find catkey for {druid}")
+    # Manually parse out the catkey from the JSON metadata
+    catalog_links = json_data["identification"]["catalogLinks"]
+    for catalog_link in catalog_links:
+        if catalog_link["catalog"] == "folio":
+            catkey = catalog_link["catalogRecordId"]
 
-    if identity_xml.find("objectLabel") != -1:
-        object_label = identity_xml.split(r"<objectLabel>")[1].split(r"</objectLabel>")[
-            0
-        ]
-
-    content_xml = xml_data.split(r"<contentMetadata")[1].split(r"</contentMetadata>")[0]
+    if "label" in json_data:
+        object_label = json_data["label"]
 
     file_entries = []
-    for line in content_xml.split("\n"):
-        if line.find("<file") != -1:
-            xml_line = re.sub(r">$", "/>", line)
-            line_xml = ET.fromstring(xml_line)
-            file_entries.append(
-                {
-                    "filename": line_xml.get("id"),
-                    "size": line_xml.get("size"),
-                    "mime_type": line_xml.get("mimetype"),
-                    "is_public": line_xml.get("publish"),
-                }
-            )
+
+    for entry in json_data["structural"]["contains"]:
+        if entry["type"] == "https://cocina.sul.stanford.edu/models/resources/image":
+            image_label = entry["label"]
+            for sub_item in entry["structural"]["contains"]:
+                if sub_item["type"] == "https://cocina.sul.stanford.edu/models/file":
+                    if (
+                        image_label == "Color"
+                        and sub_item["hasMimeType"] == "image/jp2"
+                    ):
+                        image_id = sub_item["filename"].replace(".jp2", "")
+                    file_entries.append(
+                        {
+                            "filename": sub_item["filename"],
+                            "size": sub_item["size"],
+                            "mime_type": sub_item["hasMimeType"],
+                            "is_public": sub_item["administrative"]["publish"],
+                        }
+                    )
 
     try:
-        mods_xml = (
-            "<mods" + xml_data.split(r"<mods")[1].split(r"</mods>")[0] + "</mods>"
-        )
-        xml_tree = etree.fromstring(mods_xml)
+        xml_tree = etree.fromstring(xml_data.encode("utf-8"))
     except etree.XMLSyntaxError:
         logging.error(
             f"Unable to parse MODS metadata for {druid} - record is likely missing."
@@ -313,29 +311,6 @@ def get_metadata_for_druid(druid, redownload_xml):
         "catkey": catkey,
         "object_label": object_label,
     }
-
-    # Derive the value for the IIIF info.json file URL, which is eventually
-    # used to display the roll image in a viewer such as OpenSeadragon
-    image_id_match = re.search(
-        r"^.*?<label>(?:display image|jp2|[Ii]mage \d)<\/label>.*?<file id=\"([^\.]*)\.jp2",
-        xml_data,
-        re.MULTILINE | re.DOTALL,
-    )
-    if image_id_match is not None:
-        image_id = image_id_match.group(1)
-    else:
-        # For gen2 it's https://stacks.stanford.edu/image/iiif/hd490vp4338/hd490vp4338_0001_Color/info.json
-        # The relevant line in the Cocina XML is
-        # <file id="hd490vp4338_0001_Color.jp2" mimetype="image/jp2" size="496405974" publish="yes" shelve="yes" preserve="no">
-        image_id_match = re.search(
-            r"<file id=\"([^\"]*?_Color)\.jp2\"",
-            xml_data,
-            re.MULTILINE | re.DOTALL,
-        )
-        if image_id_match is None:
-            logging.error(f"Unable to find image URL for {druid}.")
-            return None
-        image_id = image_id_match.group(1)
 
     metadata["image_url"] = (
         f"https://stacks.stanford.edu/image/iiif/{image_id.split('_')[0]}/{image_id}/info.json"
@@ -962,12 +937,12 @@ def main():
     argparser.add_argument(
         "--catalog-in-place",
         action="store_true",
-        help="Use existing catalog.json file, modifying only changed records",
+        help="Use existing catalog.json file, updating changed records and adding new ones",
     )
     argparser.add_argument(
-        "--redownload-xml",
+        "--redownload-metadata",
         action="store_true",
-        help="Always download XML files, overwriting files in input/xml/",
+        help="Always download XML and JSON files, overwriting files in input/xml and input/json",
     )
     argparser.add_argument(
         "--midi-source-dir",
@@ -1075,7 +1050,7 @@ def main():
                 },
             }
         else:
-            metadata = get_metadata_for_druid(druid, args.redownload_xml)
+            metadata = get_metadata_for_druid(druid, args.redownload_metadata)
             if metadata is None:
                 logging.info(f"Unable to get metadata for DRUID {druid}, skipping")
                 continue
@@ -1189,10 +1164,7 @@ def main():
                 catalog_entries.append(updated_entry)
 
     if not args.no_catalog:
-        if args.catalog_in_place:
-            sorted_catalog = catalog_entries
-        else:
-            sorted_catalog = sorted(catalog_entries, key=lambda i: i["title"])
+        sorted_catalog = sorted(catalog_entries, key=lambda i: i["title"])
         with open("output/catalog.json", "w", encoding="utf8") as catalog_file:
             json.dump(
                 sorted_catalog,
